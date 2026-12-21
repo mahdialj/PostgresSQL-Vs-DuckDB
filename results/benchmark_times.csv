@@ -1,0 +1,11 @@
+system,query,run,time_ms
+PostgreSQL,Q1,1,2482.529
+PostgreSQL,Q2,1,2273.845
+PostgreSQL,Q3,1,564.463
+PostgreSQL,Q4,1,3667.309
+PostgreSQL,Q3_indexed,1,7.544
+DuckDB,Q1,1,31.0
+DuckDB,Q2,1,29.6
+DuckDB,Q3,1,6.8
+DuckDB,Q4,1,142.0
+DuckDB,Q3_indexed,1,4.5

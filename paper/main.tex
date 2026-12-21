@@ -1,0 +1,883 @@
+\documentclass[11pt]{article}
+
+% ------------------------------------------------------------
+% Packages
+% ------------------------------------------------------------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric,positioning,calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\setlength{\emergencystretch}{3em}
+
+% ------------------------------------------------------------
+% Colors and code style
+% ------------------------------------------------------------
+\definecolor{pgcolor}{HTML}{257DE0}
+\definecolor{duckcolor}{HTML}{F47230}
+\definecolor{codegray}{HTML}{F5F5F5}
+\definecolor{commentgreen}{HTML}{3A7D44}
+\definecolor{keywordblue}{HTML}{1F4E9A}
+
+\lstdefinestyle{sqlstyle}{
+  language=SQL,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{keywordblue}\bfseries,
+  commentstyle=\color{commentgreen}\itshape,
+  stringstyle=\color{purple},
+  backgroundcolor=\color{codegray},
+  frame=single,
+  rulecolor=\color{black!20},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  morekeywords={EXPLAIN,ANALYZE,COPY,FORMAT,CSV,HEADER,DELIMITER,LEAST,GREATEST,BIGINT,DOUBLE,PRECISION,TIMESTAMP,REFERENCES,LIMIT,WITH,BEGIN,COMMIT,INDEX,IF,EXISTS}
+}
+\lstdefinestyle{planstyle}{
+  language={},
+  basicstyle=\ttfamily\tiny,
+  backgroundcolor=\color{codegray},
+  frame=single,
+  rulecolor=\color{black!20},
+  breaklines=true,
+  breakindent=2em,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false
+}
+\lstset{style=sqlstyle}
+
+\setlist{itemsep=2pt,topsep=4pt}
+
+% ------------------------------------------------------------
+% Title
+% ------------------------------------------------------------
+\title{\textbf{Comparing PostgreSQL and DuckDB on the New York\\Citi Bike System Data}}
+\author{
+  Mahdi Aljaberi \and Joshua Nobles\\[4pt]
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% ------------------------------------------------------------
+\begin{abstract}
+We compared the performance of PostgreSQL, a classic row-oriented relational database system, and DuckDB, a modern column-oriented analytical database system, on the 2018 New York Citi Bike System Data. The data was cleaned and transformed into a relational schema of three tables (stations, bicycles, and trips) containing 18,853,385 trips, and the same schema, data, and queries were used in both systems. We designed four queries: two simple aggregations, a selective query for the statistics of a single bicycle that tested the benefits of indexing, and a more complicated analytical query that finds the most popular routes between two stations. DuckDB was between 25.8 and 83.0 times faster than PostgreSQL on all four queries. Creating an index on the bike id of the trips table made the selective query 74.8 times faster in PostgreSQL, but only 1.5 times faster in DuckDB, because DuckDB had already created an index on the same column to enforce the foreign key constraint. With the index, the gap between the two systems on the selective query narrowed from 83.0 times to 1.7 times. These results show that DuckDB's column storage and vectorized, parallel execution give it a large advantage on analytical workloads that scan large portions of a table, while indexing remains the deciding factor for highly selective queries.
+\end{abstract}
+
+\noindent\textbf{Keywords:} query execution, query optimization, indexing, column stores, PostgreSQL, DuckDB, benchmarking
+
+% ------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+
+The goal of this project is to compare the performance of DuckDB and PostgreSQL against the New York Citi Bike System Data and to verify empirically what performance improvements can be obtained with the use of indexes and a column-oriented, vectorized query execution engine.
+
+The database system we used is PostgreSQL because it is open-source, uses SQL for data management, is ACID-compliant, and effective in managing large amounts of data. PostgreSQL is widely regarded as a standard for enterprise-level tasks and for complex data analysis and served as a baseline to compare with our second database system.
+
+For our second database system, we used DuckDB, a relational (table-oriented) DBMS that supports SQL, to see how its focus on analytical queries compares to PostgreSQL. We chose to use DuckDB as it is open-source under the MIT license, has no external dependencies, and supports direct querying of CSV files, which our dataset consists of. DuckDB is designed to support analytical query workloads, which are characterized by complex, relatively long-running queries that process significant portions of the stored dataset; for example, aggregations over entire tables or joins between several large tables~\cite{duckdb2019}.
+
+We chose this dataset and database system for our project because it is a large dataset, with many potential queries to explore the dataset. This allowed us to compare the two database systems that we used effectively. We hope to demonstrate our understanding of massive data management and of the content covered in this course, demonstrating our understanding of SQL and the sections of the syllabus on query execution and optimization.
+
+This project gave us the opportunity to test the following concepts learned in class:
+\begin{itemize}
+  \item Ability to design a conceptual model (ER diagram) for a real-world data set
+  \item Ability to translate a conceptual model into a SQL schema
+  \item Ability to write proper SQL queries
+  \item Ability to deploy database indexes
+  \item Ability to measure the performance of a SQL query and an index, and to explain it by reading the query plans generated by the optimizer
+\end{itemize}
+
+The rest of this paper is organized as follows. Section~\ref{sec:files} lists the attached files. Section~\ref{sec:dataset} describes the dataset and Section~\ref{sec:transform} its transformation. Sections~\ref{sec:er}--\ref{sec:dml} present the conceptual design, the schema, and the DML statements. Section~\ref{sec:method} describes the methodology, Section~\ref{sec:results} reports the benchmarks, and Section~\ref{sec:discussion} discusses them. Section~\ref{sec:reproduce} gives the instructions for reproducing the experiments, and Section~\ref{sec:conclusion} concludes. The full query plans are included in Appendix~\ref{app:pg} and Appendix~\ref{app:duck}.
+
+% ------------------------------------------------------------
+\section{Attached Files}
+\label{sec:files}
+
+All files are available in the project repository:
+\begin{itemize}
+  \item Data cleaning notebook: \texttt{dataclean.ipynb}
+  \item SQL DDL statements: \texttt{ddl.sql}, \texttt{ddl\_indexes.sql}
+  \item SQL DML statements: \texttt{dml.sql} (DuckDB), \texttt{dml\_postgres.sql} (PostgreSQL)
+  \item SQL queries: \texttt{queries.sql}
+  \item SQL queries for benchmarking: \texttt{benchmarkqueries.sql}
+  \item Execution times of each run: \texttt{results/benchmark\_times.csv}
+  \item Python notebook for producing graphs: \texttt{graphs.ipynb}
+  \item Instructions for reproducing the experiments: \texttt{README.md}
+\end{itemize}
+For size reasons, the raw and transformed datasets are not included. The dataset used can be downloaded from \url{https://s3.amazonaws.com/tripdata/index.html} at the \texttt{2018-citibike-tripdata.zip} link, and can be transformed into the format used by the project using the data cleaning notebook (Section~\ref{sec:reproduce}).
+
+% ------------------------------------------------------------
+\section{Dataset}
+\label{sec:dataset}
+
+The dataset we used is the New York Citi Bike System Data~\cite{citibike}. This data is provided according to the NYCBS Data Use Policy~\cite{citibikepolicy}. The dataset includes trip information for Citi Bike trips across New York from the past 13 years, including ride type and ID, ride start and end times, start and end locations (stations and latitude-longitude coordinates), and whether the rider has a membership. This dataset is large enough to test the effectiveness of different database systems.
+
+The dataset we chose provides several years of data, and we focused on the 2018 data for this project. The dataset changes format in the more recent years, and the older data provides more information for more interesting queries. The 2018 data is distributed as many CSV files. The raw data contains the following columns:
+\begin{itemize}
+  \item Trip Duration (seconds)
+  \item Start Time and Date
+  \item Stop Time and Date
+  \item Start Station Name
+  \item End Station Name
+  \item Station ID
+  \item Station Lat/Long
+  \item Bike ID
+  \item User Type (Customer = 24-hour pass or 3-day pass user; Subscriber = Annual Member)
+  \item Gender (Zero = unknown; 1 = male; 2 = female)
+  \item Year of Birth
+\end{itemize}
+
+Table~\ref{tab:head} shows a glimpse at the head of the data. Each row describes one trip, and the station name and coordinates are repeated in every trip that starts or ends at that station.
+
+\begin{table}[h]
+\centering
+\caption{The first five rows of the raw 2018 data (split in two parts for width).}
+\label{tab:head}
+\scriptsize
+\begin{subtable}{\textwidth}
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{rllrlrr}
+\toprule
+tripduration & starttime & stoptime & start station id & start station name & start lat. & start long. \\
+\midrule
+970 & 2018-01-01 13:50:57.434 & 2018-01-01 14:07:08.186 & 72 & W 52 St \& 11 Ave & 40.767272 & -73.993929 \\
+723 & 2018-01-01 15:33:30.182 & 2018-01-01 15:45:33.341 & 72 & W 52 St \& 11 Ave & 40.767272 & -73.993929 \\
+496 & 2018-01-01 15:39:18.337 & 2018-01-01 15:47:35.172 & 72 & W 52 St \& 11 Ave & 40.767272 & -73.993929 \\
+306 & 2018-01-01 15:40:13.372 & 2018-01-01 15:45:20.191 & 72 & W 52 St \& 11 Ave & 40.767272 & -73.993929 \\
+306 & 2018-01-01 18:14:51.568 & 2018-01-01 18:19:57.642 & 72 & W 52 St \& 11 Ave & 40.767272 & -73.993929 \\
+\bottomrule
+\end{tabular}}
+\end{subtable}
+
+\vspace{6pt}
+\begin{subtable}{\textwidth}
+\centering
+\begin{tabular}{rlrrrlrr}
+\toprule
+end station id & end station name & end lat. & end long. & bikeid & usertype & birth year & gender \\
+\midrule
+505  & 6 Ave \& W 33 St         & 40.749013 & -73.988484 & 31956 & Subscriber & 1992 & 1 \\
+3255 & 8 Ave \& W 31 St         & 40.750585 & -73.994685 & 32536 & Subscriber & 1969 & 1 \\
+525  & W 34 St \& 11 Ave        & 40.755942 & -74.002116 & 16069 & Subscriber & 1956 & 1 \\
+447  & 8 Ave \& W 52 St         & 40.763707 & -73.985162 & 31781 & Subscriber & 1974 & 1 \\
+3356 & Amsterdam Ave \& W 66 St & 40.774667 & -73.984706 & 30319 & Subscriber & 1992 & 1 \\
+\bottomrule
+\end{tabular}
+\end{subtable}
+\end{table}
+
+% ------------------------------------------------------------
+\section{Dataset Transformation}
+\label{sec:transform}
+
+The dataset was originally formatted as many CSV files. The goal of our dataset cleaning was to transform the data into a CSV file for each table in the schema, while removing null values and values that were not properly formatted. All the code for transforming and cleaning the dataset is included in \texttt{dataclean.ipynb}, which uses the pandas library. The notebook performed the following steps:
+\begin{enumerate}
+  \item All monthly CSV files were loaded and concatenated into one table. The integer columns (trip duration, station ids, bike id, birth year, and gender) were read with a nullable integer type, so that missing values did not turn the columns into floating point numbers.
+  \item The start and stop times were converted to timestamps. Values that could not be parsed were converted to nulls.
+  \item Rows with a null trip duration, start time, stop time, start station id, end station id, or bike id were dropped, since these columns are required by the schema.
+  \item The specific columns were checked to make sure that they contained only the correct values. For example, the gender column should contain only 0 (unknown gender), 1 (male), or 2 (female). The user type should contain only ``Customer'' or ``Subscriber.'' Birth years should be between 1800 and 2018, and coordinates should be valid latitudes and longitudes. Invalid values in these optional columns were replaced with nulls instead of dropping the whole trip.
+  \item Trips were kept only if the trip duration was not negative and the stop time was not before the start time, so that every row satisfies the \texttt{CHECK} constraints of the schema.
+\end{enumerate}
+
+For the bicycle and station tables duplicates were removed, since each bike and station appeared many times in the original dataset. The station table was built from both the start and the end station columns, so that stations that only appeared as an end station were also included. Since this version of the data did not include a trip id, one was generated for each trip in the CSV file for trips to serve as a primary key. The timestamps were written in the format \texttt{YYYY-MM-DD HH:MM:SS.ffffff} and nulls were written as empty fields, which both PostgreSQL and DuckDB read as \texttt{NULL} when loading a CSV file. After the transformation, the trips table contained 18,853,385 trips and the stations table contained 850 stations.
+
+% ------------------------------------------------------------
+\section{Conceptual Design}
+\label{sec:er}
+
+The ER diagram in Figure~\ref{fig:er} provides a faithful, complete and unambiguous specification of the data stored in the Citi Bike dataset after the transformation. Keys are underlined, an arrow points to the ``one'' side of a many-to-one relationship, and a double line indicates total participation.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  entity/.style={rectangle, draw, thick, minimum width=2.2cm, minimum height=0.9cm, font=\bfseries},
+  rel/.style={diamond, draw, thick, aspect=2, inner sep=1pt, minimum width=2.4cm, font=\small},
+  attr/.style={ellipse, draw, inner sep=1.5pt, minimum height=0.6cm, font=\footnotesize},
+  every edge/.style={draw},
+  total/.style={double, double distance=2pt},
+  node distance=1.2cm
+]
+  % entities and relationships
+  \node[entity] (trip) at (0,0) {Trip};
+  \node[entity] (station) at (0,4.2) {Station};
+  \node[entity] (bike) at (0,-4.4) {Bicycle};
+  \node[rel] (starts) at (-2.6,2.1) {starts\_at};
+  \node[rel] (ends) at (2.6,2.1) {ends\_at};
+  \node[rel] (uses) at (0,-2.4) {uses};
+
+  % trip attributes
+  \node[attr] (tid) at (-3.4,0.5) {\underline{trip\_id}};
+  \node[attr] (ut) at (-3.7,-0.35) {user\_type};
+  \node[attr] (gen) at (-3.4,-1.2) {gender};
+  \node[attr] (by) at (-2.5,-2.0) {birth\_year};
+  \node[attr] (dur) at (3.5,0.5) {trip\_duration};
+  \node[attr] (sat) at (3.7,-0.35) {started\_at};
+  \node[attr] (eat) at (3.4,-1.2) {ended\_at};
+
+  % station attributes
+  \node[attr] (sid) at (-2.8,4.6) {\underline{station\_id}};
+  \node[attr] (sname) at (2.9,4.6) {station\_name};
+  \node[attr] (slat) at (-1.2,5.5) {latitude};
+  \node[attr] (slon) at (1.3,5.5) {longitude};
+
+  % bicycle attributes
+  \node[attr] (bid) at (2.4,-4.4) {\underline{bike\_id}};
+
+  % attribute edges
+  \foreach \a in {tid,dur,sat,eat,ut,gen,by} \draw (trip) -- (\a);
+  \foreach \a in {sid,sname,slat,slon} \draw (station) -- (\a);
+  \draw (bike) -- (bid);
+
+  % relationship edges: total participation of Trip (double line), many-to-one (arrow)
+  \draw[total] (trip) -- (uses);
+  \draw[->, thick, >=latex] (uses) -- (bike);
+  \draw[total] (trip) -- (starts);
+  \draw[total] (trip) -- (ends);
+  \draw[->, thick, >=latex] (starts) -- (station);
+  \draw[->, thick, >=latex] (ends) -- (station);
+\end{tikzpicture}
+\caption{ER diagram of the Citi Bike data.}
+\label{fig:er}
+\end{figure}
+
+We made the following decisions in the design stage:
+\begin{itemize}
+  \item \textbf{Trip is an entity.} A trip has its own attributes (duration, start and stop times, and the rider's information), so it was modeled as an entity identified by a generated \texttt{trip\_id}, rather than as a relationship between a bicycle and two stations.
+  \item \textbf{Stations are a separate entity.} In the raw data the station name and coordinates are repeated in every trip. Storing them once in a Station entity removes this redundancy, and every trip only refers to the station by its id. Trip participates in \texttt{starts\_at} and \texttt{ends\_at} twice with the same entity set, once for each role.
+  \item \textbf{Bicycles are a separate entity.} A bicycle only has an id in this dataset, but modeling it as an entity allows the schema to enforce that every trip uses a known bicycle, and it is needed for Q3, which joins the trips of one bicycle with the bicycles table.
+  \item \textbf{There is no rider entity.} The dataset does not identify riders (there is no rider id), so the user type, gender, and birth year are attributes of the trip and not of a person.
+  \item \textbf{Constraints.} Every trip uses exactly one bicycle, starts at exactly one station, and ends at exactly one station (many-to-one with total participation of Trip). A bicycle or a station can participate in many trips.
+\end{itemize}
+
+% ------------------------------------------------------------
+\section{Database Schema}
+\label{sec:schema}
+
+The schema consists of three tables, representing Citi Bike stations, trips, and individual bicycles. Each entity became a table, and each many-to-one relationship with total participation became a \texttt{NOT NULL} foreign key in the trips table. The domain constraints from Section~\ref{sec:transform} became \texttt{CHECK} constraints. The schema is created using the following DDL statements (\texttt{ddl.sql}), which are the same for PostgreSQL and DuckDB:
+
+\begin{lstlisting}
+DROP TABLE IF EXISTS trips;
+DROP TABLE IF EXISTS bicycles;
+DROP TABLE IF EXISTS stations;
+
+CREATE TABLE stations (
+station_id INTEGER PRIMARY KEY,
+station_name VARCHAR(255),
+latitude DOUBLE PRECISION,
+longitude DOUBLE PRECISION,
+CHECK (latitude BETWEEN -90 AND 90),
+CHECK (longitude BETWEEN -180 AND 180)
+);
+
+CREATE TABLE bicycles (
+bike_id INTEGER PRIMARY KEY
+);
+
+CREATE TABLE trips (
+trip_id BIGINT PRIMARY KEY,
+bike_id INTEGER NOT NULL REFERENCES bicycles(bike_id),
+trip_duration INTEGER NOT NULL,
+started_at TIMESTAMP NOT NULL,
+ended_at TIMESTAMP NOT NULL,
+start_station_id INTEGER NOT NULL REFERENCES stations(station_id),
+end_station_id INTEGER NOT NULL REFERENCES stations(station_id),
+user_type VARCHAR(16),
+gender INTEGER,
+birth_year INTEGER,
+CHECK (trip_duration >= 0),
+CHECK (ended_at >= started_at),
+CHECK (user_type IN ('Customer', 'Subscriber')),
+CHECK (gender IN (0, 1, 2))
+);
+\end{lstlisting}
+
+% ------------------------------------------------------------
+\section{DML Statements}
+\label{sec:dml}
+
+The tables of the schema were populated with the following DML statements in DuckDB (\texttt{dml.sql}). The paths are relative to the root of the repository.
+
+\begin{lstlisting}
+BEGIN;
+
+COPY stations
+FROM 'data/transformed/stations.csv'
+WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',');
+
+COPY bicycles
+FROM 'data/transformed/bicycles.csv'
+WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',');
+
+COPY trips
+FROM 'data/transformed/trips.csv'
+WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',');
+
+COMMIT;
+\end{lstlisting}
+
+In PostgreSQL, the psql tool had to be used, since the PostgreSQL server did not have permission to access the user's documents folder. The \texttt{\textbackslash copy} command of psql reads the file on the client side and sends it to the server. After loading, the table statistics were collected for the query optimizer. The following script was used (\texttt{dml\_postgres.sql}):
+
+\begin{lstlisting}
+BEGIN;
+\copy stations FROM 'data/transformed/stations.csv' WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',');
+\copy bicycles FROM 'data/transformed/bicycles.csv' WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',');
+\copy trips FROM 'data/transformed/trips.csv' WITH (FORMAT CSV, HEADER TRUE, DELIMITER ',');
+COMMIT;
+
+ANALYZE stations;
+ANALYZE bicycles;
+ANALYZE trips;
+\end{lstlisting}
+
+% ------------------------------------------------------------
+\section{Methodology}
+\label{sec:method}
+
+We chose four queries to test both database systems. Q1 and Q2 are simple queries to get basic information from the database. Q3 was designed to test the benefits of indexing in both database systems. Q4 is a more complicated query designed to test the performance of both systems on larger analytical queries. All queries can be found in the \texttt{queries.sql} file.
+
+\paragraph{Q1.} Whether the duration of trips is related to gender, with the number of trips by each gender. Trips with unknown gender (0) are excluded.
+\begin{lstlisting}
+SELECT
+gender,
+COUNT(*) AS total_trips,
+AVG(trip_duration)  AS avg_duration
+FROM trips
+WHERE gender IN (1, 2)
+--exclude unknown gender (0)
+GROUP BY gender
+ORDER BY gender;
+\end{lstlisting}
+
+\paragraph{Q2.} Whether the average duration of a trip is related to subscriber status, with the total number of trips by each subscriber status.
+\begin{lstlisting}
+SELECT
+user_type,
+COUNT(*) AS total_trips,
+AVG(trip_duration) AS avg_duration
+FROM trips
+GROUP BY user_type
+ORDER BY user_type;
+\end{lstlisting}
+
+\paragraph{Q3.} The statistics for a specific bicycle (bike 16612): its number of trips, its average trip duration, and the total time it was ridden, in seconds.
+\begin{lstlisting}
+SELECT
+b.bike_id,
+COUNT(*) AS total_trips,
+AVG(t.trip_duration) AS avg_duration,
+SUM(t.trip_duration) AS total_duration
+FROM bicycles b
+JOIN trips t ON b.bike_id = t.bike_id
+WHERE b.bike_id = 16612
+GROUP BY b.bike_id;
+\end{lstlisting}
+
+\paragraph{Q4.} The 20 most popular routes between two stations. \texttt{LEAST} and \texttt{GREATEST} are used so that a trip from station A to station B and a trip from station B to station A count as the same route.
+\begin{lstlisting}
+WITH routes AS (
+SELECT LEAST(start_station_id, end_station_id) AS station_a, GREATEST(start_station_id, end_station_id) AS station_b, COUNT(*) AS total_trips
+FROM trips
+GROUP BY LEAST(start_station_id, end_station_id), GREATEST(start_station_id, end_station_id))
+SELECT s1.station_name AS station_a, s2.station_name AS station_b, r.total_trips
+FROM routes r
+JOIN stations s1 ON r.station_a = s1.station_id
+JOIN stations s2 ON r.station_b = s2.station_id
+ORDER BY r.total_trips DESC, r.station_a, r.station_b
+LIMIT 20;
+\end{lstlisting}
+
+\paragraph{Procedure.} The queries were run in pgAdmin 4 for PostgreSQL and in DBeaver for DuckDB, on the same Windows machine, with the default configuration of both systems. To perform the experiment, each query was run once normally to ensure that the output of the query was correct and consistent across both systems. Then the query was run 5 times in each system using \texttt{EXPLAIN ANALYZE} (\texttt{benchmarkqueries.sql}) to collect performance data. For PostgreSQL we recorded the \texttt{Execution Time} and for DuckDB the \texttt{Total Time} reported by \texttt{EXPLAIN ANALYZE}. Both times are measured inside the database system, so they do not include the time that pgAdmin 4 and DBeaver spend displaying the result.
+
+\paragraph{Indexing.} To test the effects of indexing, we created an index for bike id in the trips table using this code (\texttt{ddl\_indexes.sql}):
+\begin{lstlisting}
+CREATE INDEX idx_bike_id
+ON trips(bike_id);
+\end{lstlisting}
+After indexing, Q3 was run an additional five times in each system to test the improvements indexing had on performance. In PostgreSQL the statement creates a B-tree index, and in DuckDB it creates an Adaptive Radix Tree (ART) index~\cite{art2013,duckdbindex}.
+
+% ------------------------------------------------------------
+\section{Benchmarks}
+\label{sec:results}
+
+In this section we report the observed results and performance of each query, together with the query plans generated by the optimizer. The full \texttt{EXPLAIN ANALYZE} output of each query in each system, both before and after indexing, is included in Appendix~\ref{app:pg} (PostgreSQL) and Appendix~\ref{app:duck} (DuckDB).
+
+\subsection{Query Results}
+
+Both systems returned the same output for every query. Table~\ref{tab:output} summarizes the size of the result of each query and the number of rows that each query processed, as reported in the query plans.
+
+\begin{table}[h]
+\centering
+\caption{Observed results of each query (identical in both systems).}
+\label{tab:output}
+\small
+\begin{tabularx}{\textwidth}{l X}
+\toprule
+Query & Observed result \\
+\midrule
+Q1 & 2 rows (male and female). 17,245,574 trips have a known gender; the remaining 1,607,811 trips with unknown gender (0) were excluded by the filter. \\
+Q2 & 2 rows (Customer and Subscriber), covering all 18,853,385 trips, so no trip has a null user type after cleaning. \\
+Q3 & 1 row. Bike 16612 was used for 1,010 trips in 2018. \\
+Q4 & 20 rows, the top 20 of 201,016 distinct routes (unordered pairs of stations) in the 2018 data. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Performance}
+
+Table~\ref{tab:times} reports the execution time of each query in each system, and Figure~\ref{fig:times} plots the same times on a logarithmic scale. The speedup is the PostgreSQL time divided by the DuckDB time.
+% The times below are the ones in the EXPLAIN ANALYZE output in the appendices.
+% If you replace them with the averages of the 5 runs printed by graphs.ipynb, also update the
+% coordinates of Figures 2 and 3, the speedups, and the numbers in the abstract and discussion.
+
+\begin{table}[h]
+\centering
+\caption{Execution time of each query in milliseconds, from the \texttt{EXPLAIN ANALYZE} output in Appendix~\ref{app:pg} and Appendix~\ref{app:duck}.}
+\label{tab:times}
+\begin{tabular}{lrrr}
+\toprule
+Query & PostgreSQL (ms) & DuckDB (ms) & Speedup \\
+\midrule
+Q1 & 2,482.5 & 31.0 & 80.1$\times$ \\
+Q2 & 2,273.8 & 29.6 & 76.8$\times$ \\
+Q3 & 564.5 & 6.8 & 83.0$\times$ \\
+Q4 & 3,667.3 & 142.0 & 25.8$\times$ \\
+\midrule
+Q3 (indexed) & 7.5 & 4.5 & 1.7$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  width=0.85\textwidth,
+  height=7cm,
+  bar width=16pt,
+  enlarge x limits=0.18,
+  ymode=log,
+  log origin=infty,
+  ymin=1, ymax=10000,
+  ylabel={Execution time (ms, log scale)},
+  symbolic x coords={Q1,Q2,Q3,Q4},
+  xtick=data,
+  log ticks with fixed point,
+  legend style={at={(0.5,1.02)}, anchor=south, draw=none, legend columns=2},
+  nodes near coords,
+  nodes near coords style={font=\scriptsize, color=black},
+  point meta=rawy,
+  every node near coord/.append style={/pgf/number format/fixed, /pgf/number format/precision=1},
+  ymajorgrids=true,
+  grid style={black!10},
+  axis lines*=left,
+]
+\addplot[fill=pgcolor, draw=none] coordinates {(Q1,2482.5) (Q2,2273.8) (Q3,564.5) (Q4,3667.3)};
+\addplot[fill=duckcolor, draw=none] coordinates {(Q1,31.0) (Q2,29.6) (Q3,6.8) (Q4,142.0)};
+\legend{PostgreSQL, DuckDB}
+\end{axis}
+\end{tikzpicture}
+\caption{Execution time of Q1--Q4 in PostgreSQL and DuckDB (logarithmic scale).}
+\label{fig:times}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  width=0.6\textwidth,
+  height=6.5cm,
+  bar width=18pt,
+  enlarge x limits=0.4,
+  ymode=log,
+  log origin=infty,
+  ymin=1, ymax=2000,
+  ylabel={Execution time (ms, log scale)},
+  symbolic x coords={Before indexing,After indexing},
+  xtick=data,
+  log ticks with fixed point,
+  legend style={at={(0.5,1.02)}, anchor=south, draw=none, legend columns=2},
+  nodes near coords,
+  nodes near coords style={font=\scriptsize, color=black},
+  point meta=rawy,
+  every node near coord/.append style={/pgf/number format/fixed, /pgf/number format/precision=1},
+  ymajorgrids=true,
+  grid style={black!10},
+  axis lines*=left,
+]
+\addplot[fill=pgcolor, draw=none] coordinates {(Before indexing,564.5) (After indexing,7.5)};
+\addplot[fill=duckcolor, draw=none] coordinates {(Before indexing,6.8) (After indexing,4.5)};
+\legend{PostgreSQL, DuckDB}
+\end{axis}
+\end{tikzpicture}
+\caption{Execution time of Q3 before and after creating \texttt{idx\_bike\_id} (logarithmic scale).}
+\label{fig:index}
+\end{figure}
+
+\paragraph{Q1 and Q2.} PostgreSQL executed both queries with a \emph{Parallel Seq Scan} of the trips table with two workers, a \emph{Partial HashAggregate} in each worker, and a \emph{Finalize GroupAggregate} after a \emph{Gather Merge}. The scan touched 214,294 pages of 8\,kB (\texttt{shared hit=15553 read=198741} for Q1), which is the whole table, roughly 1.75\,GB, even though the queries only use two of its ten columns. DuckDB also scanned all 158 row groups of the table, but it only read the two columns that the query uses (\texttt{gender, trip\_duration} and \texttt{user\_type, trip\_duration}). For Q1 it rewrote the filter \texttt{gender IN (1, 2)} as the equivalent range filter \texttt{gender >= 1} and pushed it into the scan, and it used a \emph{Perfect Hash Group By}, since gender has only a few possible values. For Q2 it compressed the user type strings into fixed-size integers before the \emph{Hash Group By} and decompressed them only for the 2 result rows. DuckDB was 80.1 and 76.8 times faster.
+
+\paragraph{Q3.} Before indexing, PostgreSQL had no access path for \texttt{bike\_id} in the trips table, so it scanned all 18,853,385 trips and removed all but 1,010 of them with a filter (\texttt{Rows Removed by Filter: 6284125} is the average for each of the three processes). The bicycles table was accessed with an \emph{Index Only Scan} on its primary key. DuckDB already used an \emph{Index Scan} on both tables before we created \texttt{idx\_bike\_id}, and it scanned 0 of the 158 row groups of the trips table. DuckDB implicitly creates an ART index for every \texttt{PRIMARY KEY}, \texttt{UNIQUE}, and \texttt{FOREIGN KEY} constraint~\cite{duckdbindexing}, so the foreign key \texttt{trips.bike\_id REFERENCES bicycles(bike\_id)} had already given DuckDB an index on the exact column that Q3 filters on. PostgreSQL only creates indexes for primary keys and unique constraints, and not for foreign keys~\cite{pgfk}. DuckDB also aggregated the 1,010 trips before the join, so the join itself only combined one row from each side. DuckDB was 83.0 times faster.
+
+\paragraph{Q4.} PostgreSQL scanned the whole trips table in parallel and aggregated the station pairs with a \emph{Partial HashAggregate}. The 201,016 groups did not fit in the default \texttt{work\_mem} of 4\,MB, so the aggregate was split into 9 batches with about 15\,MB of disk usage in each process, and the following sort used an \emph{external merge} on disk. The station names were then joined with a \emph{Merge Join} (station\_a) and a \emph{Hash Join} (station\_b), and a \emph{top-N heapsort} kept the 20 most popular routes. DuckDB read only the two station id columns, narrowed the \texttt{LEAST} and \texttt{GREATEST} results to 2-byte integers (\texttt{SMALLINT}), aggregated them with a parallel \emph{Hash Group By} in memory, joined the station names with two \emph{Hash Joins}, and used a \emph{Top N} operator. DuckDB was 25.8 times faster. This is the smallest speedup of the four queries. Q4 is the only query with a large number of groups, and aggregating 201,016 groups was the most expensive operator in DuckDB (1.11\,s of operator time summed over threads, against 0.12\,s and 0.20\,s for the 2 groups of Q1 and Q2), so the share of the query spent in the scan, where DuckDB has its largest advantage, was smaller.
+
+\paragraph{Indexing.} After indexing, PostgreSQL replaced the parallel sequential scan of Q3 with a \emph{Bitmap Index Scan} on \texttt{idx\_bike\_id} followed by a \emph{Bitmap Heap Scan}, which read 1,002 heap pages instead of the whole table. The execution time dropped from 564.5\,ms to 7.5\,ms, a 74.8 times improvement. In DuckDB the plan after indexing was identical to the plan before indexing (an \emph{Index Scan} on the trips table), and the time changed from 6.8\,ms to 4.5\,ms, a 1.5 times difference. Since the plan did not change, we attribute this difference to run-to-run variation rather than to the new index. After indexing, DuckDB was only 1.7 times faster than PostgreSQL on Q3.
+
+% ------------------------------------------------------------
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Why DuckDB was faster on the analytical queries.} The results match the design goals of the two systems. PostgreSQL stores each table row by row, so every query that scans the trips table reads all ten columns of every trip, even when it needs only two. DuckDB stores each column separately and compressed, so Q1, Q2, and Q4 read only the columns they use. DuckDB also processes data in vectors of many values at a time instead of one row at a time~\cite{x100,duckdb2019}, and it parallelized the scans and aggregations across all available threads, while PostgreSQL planned only two parallel workers for each query with its default configuration. Finally, DuckDB used the statistics of each column to choose cheaper operators and data types, such as the perfect hash aggregate in Q1 and the 2-byte station ids in Q4.
+
+\paragraph{Reading the DuckDB timings.} The operator timings in DuckDB's profile add up to more than its total time. For example, the \emph{Hash Group By} of Q4 reports 1.11\,s while the whole query took 0.142\,s. DuckDB reports the time of each operator summed over all the threads that ran it, while the total time is the elapsed time of the query. This can be confirmed by running the same aggregation with a different number of threads: with more threads the reported operator time grows, while the total time does not. The total time is therefore the number that should be compared with the \texttt{Execution Time} of PostgreSQL.
+
+\paragraph{Why indexing mattered more for PostgreSQL.} Q3 selects 1,010 of 18,853,385 trips (0.005\%), which is the kind of highly selective query that benefits from an index. In PostgreSQL the index turned a full table scan into a direct lookup of 1,002 pages, which explains the 74.8 times improvement. In DuckDB the index was already present through the foreign key constraint, so creating \texttt{idx\_bike\_id} added a second index on the same column without changing the plan. Once both systems used an index for Q3, the difference between them almost disappeared, since neither system had to scan the table. This shows that DuckDB's advantage comes from scanning and aggregating large portions of the data, and not from point lookups, where a classic system with the right index is competitive.
+
+\paragraph{Limitations.} The experiments were run on a single Windows machine, with the default configuration of both systems and through two different client tools. PostgreSQL read most of the trips table from disk or the operating system cache (\texttt{read=198741} pages), so its times depend on the state of the cache. The \texttt{Execution Time} of PostgreSQL excludes the planning time, which was between 0.9 and 2.9\,ms, while the \texttt{Total Time} of DuckDB is the time of the whole query; this difference is small compared to the times that we measured. Increasing \texttt{work\_mem} and \texttt{max\_parallel\_workers\_per\_gather} in PostgreSQL would likely reduce the times of Q1, Q2, and Q4, but we kept the defaults in order to compare both systems as they are installed.
+
+% ------------------------------------------------------------
+\section{Instructions for Reproducing the Experiments}
+\label{sec:reproduce}
+
+All the commands below are run from the root of the repository, so that the relative paths in the SQL files resolve. The same instructions are included in \texttt{README.md}.
+\begin{enumerate}
+  \item Download \texttt{2018-citibike-tripdata.zip} from \url{https://s3.amazonaws.com/tripdata/index.html} and extract the monthly CSV files directly into \texttt{data/raw/}.
+  \item Install the Python packages with \texttt{pip install pandas matplotlib jupyter duckdb "psycopg[binary]"} and run every cell of \texttt{dataclean.ipynb}. It writes \texttt{stations.csv}, \texttt{bicycles.csv}, and \texttt{trips.csv} to \texttt{data/transformed/}.
+  \item PostgreSQL: create a database and load it with psql.
+\begin{lstlisting}[language=bash,morekeywords={}]
+createdb cis422proj
+psql -d cis422proj -f ddl.sql
+psql -d cis422proj -f dml_postgres.sql
+psql -d cis422proj -f queries.sql
+psql -d cis422proj -f benchmarkqueries.sql
+\end{lstlisting}
+  \item DuckDB: create the database file and load it with the DuckDB command line client (or run the same files in DBeaver).
+\begin{lstlisting}[language=bash,morekeywords={}]
+duckdb cis422projdbduck.duckdb < ddl.sql
+duckdb cis422projdbduck.duckdb < dml.sql
+duckdb cis422projdbduck.duckdb < queries.sql
+duckdb cis422projdbduck.duckdb < benchmarkqueries.sql
+\end{lstlisting}
+  \item \texttt{benchmarkqueries.sql} runs Q1--Q4 with \texttt{EXPLAIN ANALYZE}, creates \texttt{idx\_bike\_id}, and runs Q3 again. To repeat the benchmark, drop the index first with \texttt{DROP INDEX IF EXISTS idx\_bike\_id;}. Record the time of each of the 5 runs of each query in \texttt{results/benchmark\_times.csv}, or set \texttt{RUN\_BENCHMARKS = True} in \texttt{graphs.ipynb} to have the notebook run every query 5 times in both systems and write the file itself.
+  \item Run \texttt{graphs.ipynb} to print the average time of each query and produce the graphs in \texttt{results/}.
+\end{enumerate}
+
+% ------------------------------------------------------------
+\section{Final Conclusions}
+\label{sec:conclusion}
+
+We designed a relational schema for the 2018 Citi Bike System Data, loaded the same 18,853,385 trips into PostgreSQL and DuckDB, and compared both systems on four queries. DuckDB was between 25.8 and 83.0 times faster than PostgreSQL on every query. The largest differences were on the queries that scan and aggregate the whole trips table, where DuckDB only reads the columns it needs and processes them in parallel with a vectorized engine, while PostgreSQL reads every column of every row with two parallel workers. The smallest difference was on Q4, which spends more of its time in a large aggregation and in joins.
+
+Indexing showed the opposite picture. An index on the bike id of the trips table made Q3 74.8 times faster in PostgreSQL, but it did not change the plan in DuckDB, because DuckDB had already created an ART index on the same column to enforce the foreign key. With an index in both systems, PostgreSQL was within 1.7 times of DuckDB on Q3. We conclude that a column-oriented analytical system such as DuckDB is the better choice for exploring a large dataset like the Citi Bike data with aggregations and joins over whole tables, while a classic system such as PostgreSQL remains competitive for highly selective queries, as long as the right indexes are created. This project also showed us the value of reading query plans: the plans explained every difference that we measured, including the unexpected result that the explicit index had almost no effect in DuckDB.
+
+% ------------------------------------------------------------
+\begin{thebibliography}{9}
+
+\bibitem{citibike}
+Citi Bike NYC. \emph{System Data}. \url{https://citibikenyc.com/system-data}.
+
+\bibitem{citibikepolicy}
+Citi Bike NYC. \emph{NYCBS Data Use Policy}. \url{https://www.citibikenyc.com/data-sharing-policy}.
+
+\bibitem{duckdb2019}
+M.~Raasveldt and H.~M\"uhleisen. DuckDB: an Embeddable Analytical Database. In \emph{Proceedings of the 2019 International Conference on Management of Data (SIGMOD)}, pages 1981--1984, 2019.
+
+\bibitem{x100}
+P.~Boncz, M.~Zukowski, and N.~Nes. MonetDB/X100: Hyper-Pipelining Query Execution. In \emph{Proceedings of the Conference on Innovative Data Systems Research (CIDR)}, 2005.
+
+\bibitem{art2013}
+V.~Leis, A.~Kemper, and T.~Neumann. The Adaptive Radix Tree: ARTful Indexing for Main-Memory Databases. In \emph{Proceedings of the IEEE International Conference on Data Engineering (ICDE)}, pages 38--49, 2013.
+
+\bibitem{duckdbindex}
+DuckDB Documentation. \emph{Indexes}. \url{https://duckdb.org/docs/stable/sql/indexes}.
+
+\bibitem{duckdbindexing}
+DuckDB Documentation. \emph{Indexing} (Performance Guide). \url{https://duckdb.org/docs/stable/guides/performance/indexing}.
+
+\bibitem{pgfk}
+PostgreSQL Documentation. \emph{Constraints} (Section 5.5, Foreign Keys). \url{https://www.postgresql.org/docs/current/ddl-constraints.html}.
+
+\end{thebibliography}
+
+% ------------------------------------------------------------
+\appendix
+
+\section{PostgreSQL Query Plans}
+\label{app:pg}
+
+The following are the \texttt{EXPLAIN ANALYZE} outputs of each query in PostgreSQL, as returned by pgAdmin 4.
+
+\subsection*{Q1}
+\begin{lstlisting}[style=planstyle]
+Finalize GroupAggregate  (cost=367352.09..367352.99 rows=3 width=44) (actual time=2474.331..2482.369 rows=2.00 loops=1)
+  Group Key: gender
+  Buffers: shared hit=15553 read=198741
+  ->  Gather Merge  (cost=367352.09..367352.90 rows=7 width=44) (actual time=2474.316..2482.353 rows=6.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=15553 read=198741
+        ->  Sort  (cost=366352.06..366352.07 rows=3 width=44) (actual time=2450.061..2450.062 rows=2.00 loops=3)
+              Sort Key: gender
+              Sort Method: quicksort  Memory: 25kB
+              Buffers: shared hit=15553 read=198741
+              Worker 0:  Sort Method: quicksort  Memory: 25kB
+              Worker 1:  Sort Method: quicksort  Memory: 25kB
+              ->  Partial HashAggregate  (cost=366352.01..366352.04 rows=3 width=44) (actual time=2450.034..2450.037 rows=2.00 loops=3)
+                    Group Key: gender
+                    Batches: 1  Memory Usage: 32kB
+                    Buffers: shared hit=15539 read=198741
+                    Worker 0:  Batches: 1  Memory Usage: 32kB
+                    Worker 1:  Batches: 1  Memory Usage: 32kB
+                    ->  Parallel Seq Scan on trips  (cost=0.00..312472.06 rows=7183993 width=8) (actual time=0.581..1313.835 rows=5748524.67 loops=3)
+                          Filter: (gender = ANY ('{1,2}'::integer[]))
+                          Rows Removed by Filter: 535937
+                          Buffers: shared hit=15539 read=198741
+Planning:
+  Buffers: shared hit=68 read=1
+Planning Time: 1.211 ms
+Execution Time: 2482.529 ms
+\end{lstlisting}
+
+\subsection*{Q2}
+\begin{lstlisting}[style=planstyle]
+Finalize GroupAggregate  (cost=352748.94..352749.59 rows=2 width=50) (actual time=2266.567..2273.774 rows=2.00 loops=1)
+  Group Key: user_type
+  Buffers: shared hit=15716 read=198580
+  ->  Gather Merge  (cost=352748.94..352749.52 rows=5 width=50) (actual time=2266.556..2273.763 rows=6.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=15716 read=198580
+        ->  Sort  (cost=351748.92..351748.92 rows=2 width=50) (actual time=2244.309..2244.310 rows=2.00 loops=3)
+              Sort Key: user_type
+              Sort Method: quicksort  Memory: 25kB
+              Buffers: shared hit=15716 read=198580
+              Worker 0:  Sort Method: quicksort  Memory: 25kB
+              Worker 1:  Sort Method: quicksort  Memory: 25kB
+              ->  Partial HashAggregate  (cost=351748.89..351748.91 rows=2 width=50) (actual time=2244.264..2244.265 rows=2.00 loops=3)
+                    Group Key: user_type
+                    Batches: 1  Memory Usage: 32kB
+                    Buffers: shared hit=15700 read=198580
+                    Worker 0:  Batches: 1  Memory Usage: 32kB
+                    Worker 1:  Batches: 1  Memory Usage: 32kB
+                    ->  Parallel Seq Scan on trips  (cost=0.00..292833.65 rows=7855365 width=14) (actual time=0.614..433.527 rows=6284461.67 loops=3)
+                          Buffers: shared hit=15700 read=198580
+Planning:
+  Buffers: shared hit=7 read=1
+Planning Time: 0.900 ms
+Execution Time: 2273.845 ms
+\end{lstlisting}
+
+\subsection*{Q3}
+\begin{lstlisting}[style=planstyle]
+Finalize GroupAggregate  (cost=1000.28..313487.99 rows=1 width=52) (actual time=555.293..564.378 rows=1.00 loops=1)
+  Buffers: shared hit=15841 read=198450
+  ->  Gather  (cost=1000.28..313487.96 rows=2 width=52) (actual time=555.051..564.365 rows=3.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=15841 read=198450
+        ->  Partial GroupAggregate  (cost=0.29..312487.76 rows=1 width=52) (actual time=531.672..531.674 rows=1.00 loops=3)
+              Buffers: shared hit=15841 read=198450
+              ->  Nested Loop  (cost=0.29..312483.48 rows=569 width=8) (actual time=3.023..531.358 rows=336.67 loops=3)
+                    Buffers: shared hit=15841 read=198450
+                    ->  Parallel Seq Scan on trips t  (cost=0.00..312472.06 rows=569 width=8) (actual time=2.826..530.584 rows=336.67 loops=3)
+                          Filter: (bike_id = 16612)
+                          Rows Removed by Filter: 6284125
+                          Buffers: shared hit=15833 read=198447
+                    ->  Materialize  (cost=0.29..4.31 rows=1 width=4) (actual time=0.001..0.001 rows=1.00 loops=1010)
+                          Storage: Memory  Maximum Storage: 17kB
+                          Buffers: shared hit=8 read=3
+                          ->  Index Only Scan using bicycles_pkey on bicycles b  (cost=0.29..4.30 rows=1 width=4) (actual time=0.179..0.180 rows=1.00 loops=3)
+                                Index Cond: (bike_id = 16612)
+                                Heap Fetches: 0
+                                Index Searches: 3
+                                Buffers: shared hit=8 read=3
+Planning:
+  Buffers: shared hit=29 read=3
+Planning Time: 1.643 ms
+Execution Time: 564.463 ms
+\end{lstlisting}
+
+\subsection*{Q4}
+\begin{lstlisting}[style=planstyle]
+Limit  (cost=1166265.97..1166266.02 rows=20 width=56) (actual time=3618.156..3650.833 rows=20.00 loops=1)
+  Buffers: shared hit=15962 read=198398, temp read=5489 written=10631
+  ->  Sort  (cost=1166265.97..1167840.04 rows=629630 width=56) (actual time=3618.155..3650.830 rows=20.00 loops=1)
+        Sort Key: (count(*)) DESC, (LEAST(trips.start_station_id, trips.end_station_id)), (GREATEST(trips.start_station_id, trips.end_station_id))
+        Sort Method: top-N heapsort  Memory: 29kB
+        Buffers: shared hit=15962 read=198398, temp read=5489 written=10631
+        ->  Hash Join  (cost=936864.00..1149511.74 rows=629630 width=56) (actual time=3367.611..3618.750 rows=201016.00 loops=1)
+              Hash Cond: ((GREATEST(trips.start_station_id, trips.end_station_id)) = s2.station_id)
+              Buffers: shared hit=15959 read=198398, temp read=5489 written=10631
+              ->  Merge Join  (cost=936836.87..1147823.59 rows=629630 width=36) (actual time=3366.874..3581.039 rows=201016.00 loops=1)
+                    Merge Cond: ((LEAST(trips.start_station_id, trips.end_station_id)) = s1.station_id)
+                    Buffers: shared hit=15959 read=198390, temp read=5489 written=10631
+                    ->  Finalize GroupAggregate  (cost=936836.60..1133608.28 rows=629630 width=16) (actual time=3366.563..3557.320 rows=201016.00 loops=1)
+                          Group Key: (LEAST(trips.start_station_id, trips.end_station_id)), (GREATEST(trips.start_station_id, trips.end_station_id))
+                          Buffers: shared hit=15908 read=198386, temp read=5489 written=10631
+                          ->  Gather Merge  (cost=936836.60..1112830.49 rows=1511112 width=16) (actual time=3366.554..3486.405 rows=489907.00 loops=1)
+                                Workers Planned: 2
+                                Workers Launched: 2
+                                Buffers: shared hit=15908 read=198386, temp read=5489 written=10631
+                                ->  Sort  (cost=935836.58..937410.65 rows=629630 width=16) (actual time=3335.155..3356.992 rows=163302.33 loops=3)
+                                      Sort Key: (LEAST(trips.start_station_id, trips.end_station_id)), (GREATEST(trips.start_station_id, trips.end_station_id))
+                                      Sort Method: external merge  Disk: 4160kB
+                                      Buffers: shared hit=15908 read=198386, temp read=5489 written=10631
+                                      Worker 0:  Sort Method: external merge  Disk: 4160kB
+                                      Worker 1:  Sort Method: external merge  Disk: 4176kB
+                                      ->  Partial HashAggregate  (cost=793613.17..864427.66 rows=629630 width=16) (actual time=3128.774..3255.218 rows=163302.33 loops=3)
+                                            Group Key: LEAST(trips.start_station_id, trips.end_station_id), GREATEST(trips.start_station_id, trips.end_station_id)
+                                            Planned Partitions: 8  Batches: 9  Memory Usage: 8281kB  Disk Usage: 15144kB
+                                            Buffers: shared hit=15894 read=198386, temp read=3927 written=9063
+                                            Worker 0:  Batches: 9  Memory Usage: 8537kB  Disk Usage: 15056kB
+                                            Worker 1:  Batches: 9  Memory Usage: 8281kB  Disk Usage: 15232kB
+                                            ->  Parallel Seq Scan on trips  (cost=0.00..332110.48 rows=7855365 width=8) (actual time=0.690..1228.998 rows=6284461.67 loops=3)
+                                                  Buffers: shared hit=15894 read=198386
+                    ->  Index Scan using stations_pkey on stations s1  (cost=0.28..46.51 rows=850 width=24) (actual time=0.307..0.815 rows=850.00 loops=1)
+                          Index Searches: 1
+                          Buffers: shared hit=51 read=4
+              ->  Hash  (cost=16.50..16.50 rows=850 width=24) (actual time=0.729..0.730 rows=850.00 loops=1)
+                    Buckets: 1024  Batches: 1  Memory Usage: 57kB
+                    Buffers: shared read=8
+                    ->  Seq Scan on stations s2  (cost=0.00..16.50 rows=850 width=24) (actual time=0.530..0.624 rows=850.00 loops=1)
+                          Buffers: shared read=8
+Planning:
+  Buffers: shared hit=31 read=10
+Planning Time: 2.751 ms
+Execution Time: 3667.309 ms
+\end{lstlisting}
+
+\subsection*{Q3 (Indexed)}
+\begin{lstlisting}[style=planstyle]
+GroupAggregate  (cost=19.30..5182.88 rows=1 width=52) (actual time=7.496..7.497 rows=1.00 loops=1)
+  Buffers: shared hit=58 read=951
+  ->  Nested Loop  (cost=19.30..5172.63 rows=1365 width=8) (actual time=0.607..7.341 rows=1010.00 loops=1)
+        Buffers: shared hit=58 read=951
+        ->  Index Only Scan using bicycles_pkey on bicycles b  (cost=0.29..4.30 rows=1 width=4) (actual time=0.264..0.266 rows=1.00 loops=1)
+              Index Cond: (bike_id = 16612)
+              Heap Fetches: 0
+              Index Searches: 1
+              Buffers: shared read=3
+        ->  Bitmap Heap Scan on trips t  (cost=19.02..5154.68 rows=1365 width=8) (actual time=0.339..6.910 rows=1010.00 loops=1)
+              Recheck Cond: (bike_id = 16612)
+              Heap Blocks: exact=1002
+              Buffers: shared hit=58 read=948
+              ->  Bitmap Index Scan on idx_bike_id  (cost=0.00..18.67 rows=1365 width=0) (actual time=0.162..0.162 rows=1010.00 loops=1)
+                    Index Cond: (bike_id = 16612)
+                    Index Searches: 1
+                    Buffers: shared read=4
+Planning:
+  Buffers: shared hit=61 read=6 dirtied=2
+Planning Time: 2.894 ms
+Execution Time: 7.544 ms
+\end{lstlisting}
+
+% ------------------------------------------------------------
+\section{DuckDB Query Plans}
+\label{app:duck}
+
+The following are the \texttt{EXPLAIN ANALYZE} outputs of each query in DuckDB. DuckDB prints its plans as a tree of boxes; for readability we reproduce each plan as an indented list of operators, from the root to the table scans, with the same details, row counts, and operator timings. Children of a join are marked as \texttt{[probe]} and \texttt{[build]}. Operator timings are summed over all threads (Section~\ref{sec:discussion}).
+
+\subsection*{Q1 (Total Time: 0.0310s)}
+\begin{lstlisting}[style=planstyle]
+PROJECTION        Projections: CAST(#0 AS INTEGER), #1, #2                        2 rows      0us
+-> ORDER_BY       Order By: gender ASC                                            2 rows      0us
+-> PROJECTION     Projections: CAST(#0 AS TINYINT), #1, #2                        2 rows      0us
+-> PROJECTION     Projections: #0, #1, "/"(CAST(#2 AS DOUBLE), CAST(#3 AS DOUBLE))  2 rows    0us
+-> PROJECTION     Projections: CAST(#0 AS INTEGER), #1, #2, #1                    2 rows      0us
+-> PERFECT_HASH_GROUP_BY  Groups: #0  Aggregates: count_star(), sum_no_overflow(#1)  2 rows  120.0ms
+-> PROJECTION     Projections: gender, trip_duration                     17,245,574 rows      0us
+-> PROJECTION     Projections: CAST(#0 AS TINYINT), #1                   17,245,574 rows   40.0ms
+-> TABLE_SCAN     Table: cis422projdbduck.main.trips  Type: Sequential Scan
+                  Projections: gender, trip_duration  Filters: gender >= 1
+                  Row Groups Scanned: 158 / 158                          17,245,574 rows  150.0ms
+\end{lstlisting}
+
+\subsection*{Q2 (Total Time: 0.0296s)}
+\begin{lstlisting}[style=planstyle]
+PROJECTION        Projections: __internal_decompress_string(#0), #1, #2           2 rows      0us
+-> ORDER_BY       Order By: user_type ASC                                         2 rows      0us
+-> PROJECTION     Projections: __internal_compress_string_uhugeint(#0), #1, #2    2 rows      0us
+-> PROJECTION     Projections: #0, #1, "/"(CAST(#2 AS DOUBLE), CAST(#3 AS DOUBLE))  2 rows    0us
+-> PROJECTION     Projections: __internal_decompress_string(#0), #1, #2, #1       2 rows      0us
+-> HASH_GROUP_BY  Groups: #0  Aggregates: count_star(), sum_no_overflow(#1)       2 rows  200.0ms
+-> PROJECTION     Projections: user_type, trip_duration                  18,853,385 rows      0us
+-> PROJECTION     Projections: __internal_compress_string_uhugeint(#0), #1  18,853,385 rows  10.0ms
+-> TABLE_SCAN     Table: cis422projdbduck.main.trips  Type: Sequential Scan
+                  Projections: user_type, trip_duration
+                  Row Groups Scanned: 158 / 158                          18,853,385 rows   80.0ms
+\end{lstlisting}
+
+\subsection*{Q3 (Total Time: 0.0068s)}
+\begin{lstlisting}[style=planstyle]
+PROJECTION        Projections: #0, #1, "/"(CAST(#2 AS DOUBLE), CAST(#4 AS DOUBLE)), #3          1 row  0us
+-> PROJECTION     Projections: #0, finalize(#1), finalize(#2), finalize(#3), finalize(#4)       1 row  0us
+-> PROJECTION     Projections: __internal_decompress_integral_integer(#0, 16612), #1, #2, #3, #4  1 row  0us
+-> PERFECT_HASH_GROUP_BY  Groups: #0
+                  Aggregates: combine_aggr(#1, #2), combine_aggr(#3, #4), combine_aggr(#5, #6), combine_aggr(#7, #8)  1 row  0us
+-> PROJECTION     Projections: #4, #6, #0, #1, #5, #2, #5, #3, #5                               1 row  0us
+-> PROJECTION     Projections: #0, #1, #2, #3, __internal_compress_integral_utinyint(#4, 16612), #5, #6  1 row  0us
+-> HASH_JOIN      Join Type: INNER  Conditions: #0 = #0                                         1 row  0us
+   [probe] PROJECTION     Projections: __internal_decompress_integral_integer(#0, 16612), #1, #2, #2, #3  1 row  0us
+           -> PERFECT_HASH_GROUP_BY  Groups: #0
+                          Aggregates: count_star(), sum(#1) EXPORT_STATE, count(#2) EXPORT_STATE   1 row  0us
+           -> PROJECTION  Projections: #0, trip_duration, trip_duration                    1,010 rows  0us
+           -> PROJECTION  Projections: __internal_compress_integral_utinyint(#0, 16612), #1  1,010 rows  0us
+           -> TABLE_SCAN  Table: cis422projdbduck.main.trips  Type: Index Scan
+                          Projections: bike_id, trip_duration  Filters: bike_id = 16612
+                          Row Groups Scanned: 0 / 158                                     1,010 rows  0us
+   [build] PROJECTION     Projections: __internal_decompress_integral_integer(#0, 16612), #1, #2      1 row  0us
+           -> PERFECT_HASH_GROUP_BY  Groups: #0  Aggregates: count_star(), count_star() EXPORT_STATE  1 row  0us
+           -> PROJECTION  Projections: #0                                                    1 row  0us
+           -> PROJECTION  Projections: __internal_compress_integral_utinyint(#0, 16612)      1 row  0us
+           -> TABLE_SCAN  Table: cis422projdbduck.main.bicycles  Type: Index Scan
+                          Projections: bike_id  Filters: bike_id = 16612
+                          Row Groups Scanned: 0 / 1                                          1 row  0us
+\end{lstlisting}
+
+\subsection*{Q4 (Total Time: 0.142s)}
+\begin{lstlisting}[style=planstyle]
+PROJECTION        Projections: #0, #1, #2                                            20 rows      0us
+-> TOP_N          Top: 20  Order By: total_trips DESC, #3 ASC, #4 ASC                20 rows   10.0ms
+-> PROJECTION     Projections: station_a, station_b, total_trips, station_a, station_b  201,016 rows  0us
+-> HASH_JOIN      Join Type: INNER  Conditions: station_b = station_id           201,016 rows      0us
+   [probe] HASH_JOIN      Join Type: INNER  Conditions: station_a = station_id   201,016 rows      0us
+           [probe] PROJECTION     Projections: CAST(#0 AS INTEGER), CAST(#1 AS INTEGER), #2  201,016 rows  0us
+                   -> HASH_GROUP_BY  Groups: #0, #1  Aggregates: count_star()    201,016 rows    1.11s
+                   -> PROJECTION  Projections: CAST(least(start_station_id, end_station_id) AS SMALLINT),
+                                               CAST(greatest(start_station_id, end_station_id) AS SMALLINT)
+                                                                              18,853,385 rows  360.0ms
+                   -> TABLE_SCAN  Table: cis422projdbduck.main.trips  Type: Sequential Scan
+                                  Projections: start_station_id, end_station_id
+                                  Row Groups Scanned: 158 / 158               18,853,385 rows   80.0ms
+           [build] TABLE_SCAN     Table: cis422projdbduck.main.stations  Type: Sequential Scan
+                                  Projections: station_id, station_name
+                                  Row Groups Scanned: 1 / 1                          850 rows      0us
+   [build] TABLE_SCAN     Table: cis422projdbduck.main.stations  Type: Sequential Scan
+                          Projections: station_id, station_name
+                          Row Groups Scanned: 1 / 1                                  850 rows      0us
+\end{lstlisting}
+
+\subsection*{Q3 (Indexed) (Total Time: 0.0045s)}
+The plan of Q3 after creating \texttt{idx\_bike\_id} was identical to the plan of Q3 above, operator for operator, including the \emph{Index Scan} on the trips table with 0 of 158 row groups scanned and 1,010 rows. Only the total time changed, from 0.0068s to 0.0045s.
+
+\end{document}
