@@ -1,9 +1,5 @@
 # CIS422 Final Project: PostgreSQL vs. DuckDB on the Citi Bike System Data
 
-## Team Members
-
-Our group has two members: Mahdi Aljaberi and Joshua Nobles. We worked together on the project. We both contributed to all areas of the project, but Mahdi focused on the documentation and diagrams, and Joshua focused on the code and execution.
-
 ## Dataset
 
 The dataset we used is the [New York Citi Bike System Data](https://citibikenyc.com/system-data). This data is provided according to the [NYCBS Data Use Policy](https://www.citibikenyc.com/data-sharing-policy). The dataset includes trip information for Citi Bike trips across New York from the past 13 years, including ride type and ID, ride start and end times, start and end locations (stations and latitude-longitude coordinates), and whether the rider has a membership. This dataset is large enough to test the effectiveness of different database systems.
